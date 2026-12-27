@@ -104,7 +104,7 @@
 - [Optimization](develop/optimization.md): the binding performance-engineering rules, the working procedure (diagnostic groups, counters, scaling checks, candidate list) and the per-iteration checklist
 - [Test speed-ups](develop/test-speed.md): loop runs scoped to the diff, the full run once at final identity, grouped test commands and warm caches
 - [Development workspace cleanup](develop/cleanup.md): ownership checks, verified recovery, evidence retention, and disk-space reporting
-- [Publishing the LayerFS packages to npm](develop/npm-release.md): `@layerfs/node` and `@layerfs/cli`: release build, tarball checks, the first prerelease, verification and rollback
+- [Releasing @layerfs/node](develop/npm-release.md) covers GitHub Release tarballs, offline installation and opt-in npm Trusted Publishing.
 
 ## Explore
 

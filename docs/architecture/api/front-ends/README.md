@@ -169,9 +169,12 @@ runtime, and the system loader enforces the binary's symbol versions.
 See [addon selection](bindings.md#addon-selection) and the
 [build and pack commands](../../../../api/README.md#package-and-install).
 
-Publishing, logging in and rollback are the owner's steps. Keep credentials
-out of the repository, command line and logs. A published version is never
-reused.
+The [release workflow](../../../../.github/workflows/nightly.yml) packs
+the SDK and four TLS-enabled addons from one commit. Each GitHub Release
+includes the five tarballs, their hashes and a manifest. Only an explicit
+upstream dispatch on `main` can also publish to npm. The OIDC job checks
+the downloaded tarballs against the packaging job's hashes and publishes
+the platform packages before the SDK. See the [Node release guide](../../../develop/npm-release.md).
 
 ## Demonstration
 

@@ -80,6 +80,11 @@ is in the [SDK guide](node/README.md#platforms-and-addon-loading).
 
 ### Package and install
 
+Each stable and nightly GitHub Release includes the SDK and all four
+native packages as five version-matched npm tarballs. For checksums,
+offline installation and opt-in npm Trusted Publishing, see the
+[Node release guide](../docs/develop/npm-release.md).
+
 The main package ships JavaScript and types. Each optional package ships
 one addon. Use the same reviewed source for the [four targets](scripts/node-targets.mjs).
 
@@ -104,7 +109,7 @@ Targeted builds write to `node-prebuilds/` in the Cargo target directory
 
 ```bash
 OPENSSL_STATIC=1 OPENSSL_LIB_DIR=/usr/lib/x86_64-linux-gnu OPENSSL_INCLUDE_DIR=/usr/include \
-  npm --prefix api run build:native -- --target x86_64-unknown-linux-gnu
+  npm --prefix api run build:native -- --features tls --target x86_64-unknown-linux-gnu
 OUT=$(mktemp -d)
 node api/scripts/node-packages.mjs --out "$OUT" --pack --target x86_64-unknown-linux-gnu \
   --openssl-copyright /usr/share/doc/libssl-dev/copyright
@@ -129,7 +134,7 @@ Use `--artifacts <dir>` to read from a different directory and
 `--openssl-copyright <file>` for Linux static builds. The output directory must
 be new or empty. Omit `--pack` to stage directories without creating archives.
 The default version comes from [the SDK manifest](node/package.json).
-`--version 2.0.0-nightly.20261227`, for example, changes only the staged
+`--version 2.0.1-nightly.202612272300`, for example, changes only the staged
 versions and all four exact pins. Each native package checks its addon at
 `prepack`. Staging and packing make no registry changes.
 See [packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release).
