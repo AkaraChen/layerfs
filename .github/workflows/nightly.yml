@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Build even if main has not changed since the last nightly
+        description: Build even if the source commit has not changed since the last nightly
         type: boolean
         default: false
       version:
@@ -16,6 +16,10 @@ on:
       commit:
         description: The commit on main the stable release is built from; empty for its head
         type: string
+      publish_npm:
+        description: Also publish the five Node packages to npm from upstream main via OIDC
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,13 +48,21 @@ jobs:
           FORCE: ${{ inputs.force }}
           VERSION: ${{ inputs.version }}
           FROM: ${{ inputs.commit }}
+          FORK_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork }}
+          PUBLISH_NPM: ${{ inputs.publish_npm && github.repository == 'Ephemeral-AI-Lab/layerfs' }}
           TZ: Asia/Shanghai
         run: |
-          # A dispatch can name a different ref. Resolve main once for all build jobs.
+          # Only a manual fork nightly tests the selected ref instead of main.
           repo="repos/$GITHUB_REPOSITORY"
           if [[ -z $VERSION && -n $FROM ]]; then echo "commit goes with version"; exit 1; fi
+          if [[ $FORK_DISPATCH == true && -z $VERSION ]]; then FROM=$GITHUB_SHA; fi
           commit=$(gh api "$repo/commits/${FROM:-main}" --jq .sha)
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          # npm provenance identifies the dispatch commit.
+          if [[ $PUBLISH_NPM == true && ( $GITHUB_REF != refs/heads/main || $commit != "$GITHUB_SHA" ) ]]; then
+            echo "For npm publication, dispatch on main and build its current commit"
+            exit 1
+          fi
           if [[ -n $VERSION ]]; then
             # The commit is on main, says this version itself and has its release text; the tag is new.
             [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -79,7 +91,7 @@ jobs:
           if [[ -n $previous && $FORCE != true ]]; then
             last=$(gh api "$repo/commits/$previous" --jq .sha)
             if [[ $commit == "$last" ]]; then
-              echo "Skipping unchanged main ($commit, $previous)" >> "$GITHUB_STEP_SUMMARY"
+              echo "Skipping unchanged commit ($commit, $previous)" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
           fi
@@ -132,7 +144,13 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
-      - name: Build host tools and package both skills
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.platform != 'bundle-linux'
+        with:
+          node-version: '^24.11.0'
+          package-manager-cache: false
+
+      - name: Build host tools and Node addons, and package skills
         if: matrix.platform != 'bundle-linux'
         env:
           TARGETS: ${{ matrix.targets }}
@@ -148,11 +166,14 @@ jobs:
             export MACOSX_DEPLOYMENT_TARGET=12.0 COPYFILE_DISABLE=1
           fi
 
-          mkdir dist
+          mkdir -p dist/node-prebuilds
           IFS=, read -r -a targets <<< "$TARGETS"
           for target in "${targets[@]}"; do
             # Build from the root so Cargo supplies the ARMv8 and SQLite flags.
             cargo +1.85.1 build --locked --release --features layerfs-cli/tls --target "$target" "${args[@]}"
+            node api/scripts/native-addon.mjs --features tls --target "$target"
+            file=$(node -p "require('./api/scripts/node-targets.mjs').targetFor(process.argv[1]).file" "$target")
+            addon="target/node-prebuilds/$file"
             arch=${target%%-*}
             host="host-$arch"
             mkdir -p "$host/bin" "$host/skills"
@@ -160,15 +181,21 @@ jobs:
             if [[ $PLATFORM == linux ]]; then
               cp "target/$target/release/layerfs-sandbox-helper" "$host/bin/"
               cp /usr/share/doc/libssl-dev/copyright "$host/OpenSSL.copyright"
-              readelf -d "$host"/bin/* > dynamic.txt
+              mkdir "dist/$arch"
+              cp "$host/OpenSSL.copyright" "dist/$arch/"
+              readelf -d "$host"/bin/* "$addon" > dynamic.txt
               if grep -E 'NEEDED.*lib(ssl|crypto)\.' dynamic.txt; then exit 1; fi
             else
-              for binary in "$host"/bin/*; do lipo "$binary" -verify_arch "${arch/aarch64/arm64}"; done
+              for binary in "$host"/bin/* "$addon"; do lipo "$binary" -verify_arch "${arch/aarch64/arm64}"; done
             fi
             if [[ $target != x86_64-apple-darwin ]]; then
               "$host/bin/layerfs" --version --json | jq -e --arg sha "$LAYERFS_BUILD_COMMIT" \
                 '.commit == $sha and .dirty == false and (.features | index("tls") != null)'
+              LAYERFS_NATIVE="$addon" node --input-type=module -e '
+                import { table, close } from "./api/node/src/index.js";
+                if (!table.length || close() !== 0) throw new Error("Node addon smoke check failed");'
             fi
+            cp "$addon" dist/node-prebuilds/
             cp LICENSE "$host/"
             cp -R skills/develop-in-layerfs skills/contribute-to-layerfs skills/review-layerfs "$host/skills/"
             tar -czf "dist/layerfs-$TAG-$PLATFORM-$arch.tar.gz" -C "$host" .
@@ -202,7 +229,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/
           if-no-files-found: error
           compression-level: 0
           retention-days: 2
@@ -211,24 +238,62 @@ jobs:
     needs: [plan, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      npm_sums: ${{ steps.assets.outputs.npm_sums }}
     permissions:
       contents: write
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: |
+            api/node
+            api/scripts
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '^24.11.0'
+          package-manager-cache: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: nightly-*
           merge-multiple: true
           path: dist
 
+      - name: Pack the SDK and its four exact optional dependencies
+        run: |
+          NPM_VERSION=${TAG#v}
+          if [[ $TAG =~ ^nightly-([0-9]{8})-([0-9]{4})$ ]]; then
+            base=$(node -p "require('./api/node/package.json').version")
+            NPM_VERSION="${base%%-*}-nightly.${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+          fi
+          # Keep the two runners' notices separate until we know they agree.
+          cmp dist/{x86_64,aarch64}/OpenSSL.copyright
+          cp dist/x86_64/OpenSSL.copyright dist/OpenSSL.copyright
+          node api/scripts/node-packages.mjs --out npm-dist --artifacts dist/node-prebuilds \
+            --version "$NPM_VERSION" --openssl-copyright dist/OpenSSL.copyright --pack
+          cp npm-dist/*.tgz dist/
+          echo "NPM_VERSION=$NPM_VERSION" >> "$GITHUB_ENV"
+
       - name: Check the complete asset set and record each digest
+        id: assets
         working-directory: dist
         env:
           TIMESTAMP: ${{ needs.plan.outputs.timestamp }}
         run: |
           sha256sum "layerfs-$TAG-"{linux,darwin,bundle-linux,sources-linux}-{x86_64,aarch64}.tar.gz > SHA256SUMS
+          # Pass the exact hashes to the OIDC job in publication order, SDK last.
+          {
+            echo 'npm_sums<<EOF'
+            sha256sum layerfs-node-{darwin-arm64,darwin-x64,linux-x64-gnu,linux-arm64-gnu}-"$NPM_VERSION.tgz" \
+              "layerfs-node-$NPM_VERSION.tgz" | tee -a SHA256SUMS
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
           jq -Rn --arg tag "$TAG" --arg commit "$COMMIT" --arg timestamp "$TIMESTAMP" '
             {tag: $tag, commit: $commit, timestamp: $timestamp,
              assets: [inputs | split("  ") | {name: .[1], sha256: .[0]}]}' < SHA256SUMS > manifest.json
@@ -240,6 +305,8 @@ jobs:
           PREVIOUS: ${{ needs.plan.outputs.previous }}
         run: |
           # gh stages the assets on a draft, then publishes it.
+          assets=(dist/SHA256SUMS)
+          while read -r _ file; do assets+=("dist/$file"); done < dist/SHA256SUMS
           if [[ $TAG == v* ]]; then
             gh api -H "Accept: application/vnd.github.raw" \
               "repos/$GITHUB_REPOSITORY/contents/docs/release-notes/${TAG#v}/github-release.md?ref=$COMMIT" > page.md
@@ -247,11 +314,43 @@ jobs:
             sed "1,/^---$/d" page.md > notes.md
             [[ -n $title && -s notes.md ]]
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
-              --latest --title "$title" --notes-file notes.md dist/*
+              --latest --title "$title" --notes-file notes.md "${assets[@]}"
             exit 0
           fi
           notes=(--generate-notes)
           if [[ -n $PREVIOUS ]]; then notes+=(--notes-start-tag "$PREVIOUS"); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
-            --prerelease --latest=false --title "LayerFS $TAG" --notes "Built from main at $COMMIT. No test suite ran on this build." \
-            "${notes[@]}" dist/*
+            --prerelease --latest=false --title "LayerFS $TAG" --notes "Built at $COMMIT. No test suite ran on this build." \
+            "${notes[@]}" "${assets[@]}"
+
+  publish-npm:
+    needs: [plan, publish]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_npm && github.repository == 'Ephemeral-AI-Lab/layerfs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '^24.11.0'
+          package-manager-cache: false
+
+      - name: Download the published tarballs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tgz'
+
+      - name: Verify all five before publishing the platforms and then the SDK
+        env:
+          NPM_SUMS: ${{ needs.publish.outputs.npm_sums }}
+        run: |
+          sha256sum --check --strict <<< "$NPM_SUMS"
+          channel=nightly
+          if [[ $TAG == v* ]]; then channel=latest; fi
+          while read -r _ tarball; do
+            npm publish "./$tarball" --ignore-scripts --access public --provenance --tag "$channel" </dev/null
+          done <<< "$NPM_SUMS"

@@ -18,6 +18,12 @@ packages, install with optional dependencies enabled.
 npm install @layerfs/node --include=optional
 ```
 
+For a GitHub Release without a corresponding npm publication, download
+`layerfs-node-<version>.tgz` and `layerfs-node-<platform>-<version>.tgz`
+from the same release. Verify both against `SHA256SUMS` and pass both
+paths to `npm install --offline`. The platform is the suffix after
+`@layerfs/node-` in the table below.
+
 ## Platforms and addon loading
 
 The SDK pins four optional packages to its own version. npm selects the
